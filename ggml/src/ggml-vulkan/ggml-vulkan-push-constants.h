@@ -200,6 +200,81 @@ struct vk_op_fwht_push_constants {
     float scale;
 };
 
+struct vk_op_inkling_l2_clip_push_constants {
+    uint32_t ne0;
+    uint32_t ne1;
+    uint32_t a_offset;
+    uint32_t s_offset;
+    uint32_t d_offset;
+    float threshold;
+    float eps;
+};
+
+struct vk_op_inkling_depth_mix_push_constants {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+    uint32_t q_offset;
+    uint32_t s_offset[8];
+    uint32_t d_offset;
+    float scale;
+    float eps;
+};
+
+struct vk_op_inkling_ctrl_gate_push_constants {
+    uint32_t n;
+    uint32_t rank;
+    uint32_t c_offset;
+    uint32_t m_offset;
+    uint32_t w_offset;
+    uint32_t d_offset;
+    float eps;
+};
+
+struct vk_op_inkling_ctrl_apply_push_constants {
+    uint32_t n;
+    uint32_t c_offset;
+    uint32_t m_offset;
+    uint32_t g_offset;
+    uint32_t a_offset;
+    uint32_t f_offset;
+    uint32_t d_offset;
+};
+
+struct vk_op_inkling_short_conv_push_constants {
+    uint32_t n_ch;
+    uint32_t n_conv;
+    uint32_t n_seq_tokens;
+    uint32_t n_head;
+    uint32_t c_offset;
+    uint32_t p_offset;
+    uint32_t p_nb2;
+    uint32_t w_offset;
+    uint32_t y_offset;
+    uint32_t d_offset;
+    float factor;
+};
+
+struct vk_op_inkling_short_conv_state_push_constants {
+    uint32_t n_ch;
+    uint32_t n_cols;
+    uint32_t n_seq_tokens;
+    uint32_t p_offset;
+    uint32_t p_nb2;
+    uint32_t c_offset;
+    uint32_t d_offset;
+    uint32_t d_nb1;
+};
+
+struct vk_op_inkling_rel_table_push_constants {
+    uint32_t n_rel;
+    uint32_t n_extent;
+    uint32_t n_head;
+    uint32_t b_offset;
+    uint32_t r_offset;
+    uint32_t s_offset;
+    uint32_t d_offset;
+};
+
 struct vk_op_dsv4_hc_comb_push_constants {
     uint32_t n_tokens;
 
@@ -536,6 +611,8 @@ struct vk_op_topk_moe_push_constants {
     uint32_t with_norm;
     float output_scale;
     float output_bias;
+    float sum_scale;
+    float sum_bias;
 };
 
 struct vk_op_add_id_push_constants {

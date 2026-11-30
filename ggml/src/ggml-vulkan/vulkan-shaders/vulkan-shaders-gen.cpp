@@ -1005,7 +1005,7 @@ void process_shaders() {
                                      "elu", "xielu", "sgn", "softplus", "step", "round", "ceil", "floor", "trunc"}) {
             string_to_spv(op + "_" + t, "unary.comp", merge_maps(dict, {{"OP", "op_" + op}}));
         }
-        for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick"}) {
+        for (const std::string op : {"geglu", "reglu", "swiglu", "swiglu_oai", "swiglu_clamp", "geglu_erf", "geglu_quick", "situ"}) {
             string_to_spv(op + "_" + t, op + ".comp", dict);
         }
         string_to_spv("log_" + t, "log.comp", dict);
@@ -1081,6 +1081,13 @@ void process_shaders() {
     string_to_spv("dsv4_hc_comb_f32", "dsv4_hc_comb.comp", {});
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
+    string_to_spv("inkling_l2_clip_f32", "inkling_l2_clip.comp", {});
+    string_to_spv("inkling_depth_mix_f32", "inkling_depth_mix.comp", {});
+    string_to_spv("inkling_ctrl_gate_f32", "inkling_ctrl_gate.comp", {});
+    string_to_spv("inkling_ctrl_apply_f32", "inkling_ctrl_apply.comp", {});
+    string_to_spv("inkling_short_conv_f32", "inkling_short_conv.comp", {});
+    string_to_spv("inkling_short_conv_state_f32", "inkling_short_conv_state.comp", {});
+    string_to_spv("inkling_rel_table_f32", "inkling_rel_table.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

@@ -3710,6 +3710,39 @@ static void ggml_compute_forward_swiglu_clamp(const ggml_compute_params * params
     }
 }
 
+// ggml_compute_forward_situ
+
+static void ggml_compute_forward_situ(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && src1 && src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(src1) && ggml_is_contiguous_1(dst));
+    GGML_ASSERT(ggml_are_same_shape(src0, dst) && ggml_are_same_shape(src1, dst));
+
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float lb   = ggml_get_op_params_f32(dst, 3);
+
+    const int64_t nc = dst->ne[0];
+    const int64_t nr = ggml_nrows(dst);
+
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const float * a = (const float *) ((const char *) src0->data + ir*src0->nb[1]);
+        const float * b = (const float *) ((const char *) src1->data + ir*src1->nb[1]);
+        float       * d = (float *) ((char *) dst->data + ir*dst->nb[1]);
+
+        for (int64_t i = 0; i < nc; ++i) {
+            const float up = lb > 0.0f ? lb*tanhf(b[i]/lb) : b[i];
+            d[i] = beta*tanhf(a[i]/beta)/(1.0f + expf(-a[i]))*up;
+        }
+    }
+}
+
 // ggml_compute_forward_geglu_erf
 
 static void ggml_compute_forward_geglu_erf_f32(
@@ -8869,6 +8902,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * kv_rows = dst->src[5];
+    const ggml_tensor * rel_table = dst->src[6]; // relative-position bias
+    const ggml_tensor * pos_q     = dst->src[7];
+    const ggml_tensor * pos_kv    = dst->src[8];
 
     GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
     GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
@@ -8973,6 +9009,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
 
+        const float   * rel_row = rel_table ? (const float *) ((const char *) rel_table->data + iq2*rel_table->nb[1] + iq1*rel_table->nb[2]) : nullptr;
+        const int64_t   rel_ext = rel_table ? rel_table->ne[0] - 1 : 0;
+        const int64_t   pos     = rel_table ? ((const int32_t *) pos_q->data)[iq1] : 0;
+        const int32_t * pos_c   = rel_table ? (const int32_t *) pos_kv->data : nullptr;
+
         // online softmax / attention
         // loop over n_kv and n_head_kv
         // ref: https://arxiv.org/pdf/2112.05682.pdf
@@ -9000,6 +9041,11 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
 
             s += mv; // apply mask
+
+            if (rel_row) {
+                const int64_t d = pos - pos_c[ik1];
+                s += rel_row[d >= 0 && d < rel_ext ? d : rel_ext];
+            }
 
             const float Mold = M;
 
@@ -9496,7 +9542,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    const bool use_split_kv_path = !use_ref && !kv_rows && !dst->src[6] && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;
@@ -9553,7 +9599,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !dst->src[6] &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -10512,6 +10558,10 @@ void ggml_compute_forward_glu(
             {
                 ggml_compute_forward_swiglu_clamp(params, dst);
             } break;
+        case GGML_GLU_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, dst);
+            } break;
         default:
             {
                 GGML_ABORT("fatal error");
@@ -11343,6 +11393,311 @@ void ggml_compute_forward_gated_delta_net(
     }
 }
 
+
+// ggml_compute_forward_inkling
+
+static void ggml_inkling_l2_clip_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * a     = dst->src[0];
+    const ggml_tensor * scale = dst->src[1];
+
+    const float threshold = ggml_get_op_params_f32(dst, 1);
+    const float eps       = ggml_get_op_params_f32(dst, 2);
+
+    const int64_t n  = a->ne[0];
+    const int64_t nr = ggml_nrows(a);
+
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const float * x = (const float *) a->data + ir*n;
+        const float * s = scale ? (const float *) scale->data + (ir % scale->ne[1])*n : nullptr;
+        float       * y = (float *) dst->data + ir*n;
+
+        ggml_float sum = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = s ? x[i]*s[i] : x[i];
+            y[i] = v;
+            sum += (ggml_float) v*v;
+        }
+
+        const float factor = MIN(threshold/(sqrtf((float) sum) + eps), 1.0f);
+        for (int64_t i = 0; i < n; ++i) {
+            y[i] *= factor;
+        }
+    }
+}
+
+static void ggml_inkling_depth_mix_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * query = dst->src[0];
+
+    int n_states = 0;
+    while (n_states < GGML_MAX_SRC - 1 && dst->src[n_states + 1]) {
+        n_states++;
+    }
+
+    const float scale = ggml_get_op_params_f32(dst, 1);
+    const float eps   = ggml_get_op_params_f32(dst, 2);
+
+    const int64_t n_embd   = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    const int64_t n_query  = dst->ne[2];
+
+    const int64_t nr  = n_tokens*n_query;
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t iq = ir / n_tokens;
+        const int64_t it = ir % n_tokens;
+
+        const float * q = (const float *) query->data + iq*n_embd;
+        float       * y = (float *) dst->data + (iq*n_tokens + it)*n_embd;
+
+        float score[GGML_MAX_SRC];
+        float norm [GGML_MAX_SRC];
+        float max_score = -INFINITY;
+        for (int s = 0; s < n_states; ++s) {
+            const float * x = (const float *) dst->src[s + 1]->data + it*n_embd;
+            ggml_float ss = 0.0;
+            ggml_float d  = 0.0;
+            for (int64_t i = 0; i < n_embd; ++i) {
+                ss += (ggml_float) x[i]*x[i];
+                d  += (ggml_float) x[i]*q[i];
+            }
+            norm[s]  = 1.0f/sqrtf((float) (ss/n_embd) + eps);
+            score[s] = (float) d*norm[s]*scale;
+            max_score = MAX(max_score, score[s]);
+        }
+
+        float sum = 0.0f;
+        for (int s = 0; s < n_states; ++s) {
+            score[s] = expf(score[s] - max_score);
+            sum += score[s];
+        }
+
+        for (int64_t i = 0; i < n_embd; ++i) {
+            y[i] = 0.0f;
+        }
+        for (int s = 0; s < n_states; ++s) {
+            const float * x = (const float *) dst->src[s + 1]->data + it*n_embd;
+            const float w = score[s]/sum*norm[s];
+            for (int64_t i = 0; i < n_embd; ++i) {
+                y[i] += w*x[i];
+            }
+        }
+    }
+}
+
+static void ggml_inkling_ctrl_gate_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * cur     = dst->src[0];
+    const ggml_tensor * message = dst->src[1];
+    const ggml_tensor * down    = dst->src[2];
+
+    const float eps = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n    = cur->ne[0];
+    const int64_t rank = dst->ne[0];
+
+    const int64_t nr  = dst->ne[1];
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t it = ir0; it < ir1; ++it) {
+        const float * c = (const float *) cur->data     + it*n;
+        const float * m = (const float *) message->data + it*n;
+
+        ggml_float ssc = 0.0;
+        ggml_float ssm = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            ssc += (ggml_float) c[i]*c[i];
+            ssm += (ggml_float) m[i]*m[i];
+        }
+        const float nc = 1.0f/sqrtf((float) (ssc/n) + eps);
+        const float nm = 1.0f/sqrtf((float) (ssm/n) + eps);
+
+        for (int64_t r = 0; r < rank; ++r) {
+            const float * w = (const float *) down->data + r*2*n;
+            ggml_float dc = 0.0;
+            ggml_float dm = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                dc += (ggml_float) w[i]*c[i];
+                dm += (ggml_float) w[n + i]*m[i];
+            }
+            ((float *) dst->data)[it*rank + r] = (float) dc*nc + (float) dm*nm;
+        }
+    }
+}
+
+static void ggml_inkling_ctrl_apply_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * cur     = dst->src[0];
+    const ggml_tensor * message = dst->src[1];
+    const ggml_tensor * gate    = dst->src[2];
+    const ggml_tensor * gain    = dst->src[3];
+    const ggml_tensor * forget  = dst->src[4];
+
+    const int64_t n    = cur->ne[0];
+    const int64_t rank = gate->ne[0];
+
+    const int64_t nr  = n*cur->ne[1];
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t it = ir / n;
+        const int64_t ic = ir % n;
+
+        const float * g = (const float *) gate->data   + it*rank;
+        const float * a = (const float *) gain->data   + ic*rank;
+        const float * f = (const float *) forget->data + ic*rank;
+
+        ggml_float sa = 0.0;
+        ggml_float sf = 0.0;
+        for (int64_t r = 0; r < rank; ++r) {
+            sa += (ggml_float) a[r]*g[r];
+            sf += (ggml_float) f[r]*g[r];
+        }
+
+        const float c = ((const float *) cur->data)[ir];
+        const float m = ((const float *) message->data)[ir];
+        ((float *) dst->data)[ir] = c - tanhf((float) sf)*c + tanhf((float) sa)*m;
+    }
+}
+
+static void ggml_inkling_short_conv_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * cur     = dst->src[0];
+    const ggml_tensor * past    = dst->src[1];
+    const ggml_tensor * weight  = dst->src[2];
+    const ggml_tensor * dynamic = dst->src[3];
+
+    const float factor = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n_conv       = weight->ne[0];
+    const int64_t n_ch         = cur->ne[0];
+    const int64_t n_seqs       = past->ne[2];
+    const int64_t n_seq_tokens = cur->ne[1]/n_seqs;
+    const int64_t n_head       = dynamic ? dynamic->ne[0]/n_conv : 1;
+
+    const int64_t nr  = cur->ne[1];
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t is = ir / n_seq_tokens;
+        const int64_t it = ir % n_seq_tokens;
+
+        const float * xs = (const float *) cur->data + is*n_seq_tokens*n_ch;
+        const float * dy = dynamic ? (const float *) dynamic->data + ir*n_conv*n_head : nullptr;
+        float       * y  = (float *) dst->data + ir*n_ch;
+
+        for (int64_t ic = 0; ic < n_ch; ++ic) {
+            const float * w = (const float *) weight->data + ic*n_conv;
+            const float * p = (const float *) ((const char *) past->data + is*past->nb[2]) + ic*(n_conv - 1);
+            const float * d = dy ? dy + (ic/(n_ch/n_head))*n_conv : nullptr;
+
+            ggml_float sum = 0.0;
+            for (int64_t lag = 0; lag < n_conv; ++lag) {
+                const float x = it - lag >= 0 ? xs[(it - lag)*n_ch + ic] : p[n_conv - 1 + it - lag];
+                sum += (ggml_float) x*(w[n_conv - 1 - lag] + (d ? d[lag] : 0.0f));
+            }
+            y[ic] = factor*(xs[it*n_ch + ic] + (float) sum);
+        }
+    }
+}
+
+static void ggml_inkling_short_conv_state_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * past = dst->src[1];
+    const ggml_tensor * cur  = dst->src[2];
+
+    const int64_t n_cols       = past->ne[0];
+    const int64_t n_ch         = past->ne[1];
+    const int64_t n_seqs       = past->ne[2];
+    const int64_t n_seq_tokens = cur->ne[1]/n_seqs;
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    for (int64_t is = 0; is < n_seqs; ++is) {
+        const float * xs = (const float *) cur->data + is*n_seq_tokens*n_ch;
+        const float * p  = (const float *) ((const char *) past->data + is*past->nb[2]);
+        float       * y  = (float *) ((char *) dst->data + is*dst->nb[1]);
+
+        for (int64_t ic = 0; ic < n_ch; ++ic) {
+            for (int64_t j = 0; j < n_cols; ++j) {
+                const int64_t it = n_seq_tokens - n_cols + j;
+                y[ic*n_cols + j] = it >= 0 ? xs[it*n_ch + ic] : p[ic*n_cols + n_cols + it];
+            }
+        }
+    }
+}
+
+static void ggml_inkling_rel_table_cpu(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * bias  = dst->src[0];
+    const ggml_tensor * r     = dst->src[1];
+    const ggml_tensor * sinks = dst->src[2];
+
+    const int64_t n_rel    = bias->ne[0];
+    const int64_t n_extent = bias->ne[1];
+    const int64_t n_row    = dst->ne[0];
+    const int64_t n_head   = dst->ne[1];
+
+    const int64_t nr  = n_head*dst->ne[2];
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const float * rv   = (const float *) r->data + ir*n_rel;
+        const float   sink = ((const float *) sinks->data)[ir];
+        float       * y    = (float *) dst->data + ir*n_row;
+
+        for (int64_t d = 0; d < n_extent; ++d) {
+            const float * b = (const float *) bias->data + d*n_rel;
+            ggml_float sum = 0.0;
+            for (int64_t i = 0; i < n_rel; ++i) {
+                sum += (ggml_float) b[i]*rv[i];
+            }
+            y[d] = (float) sum - sink;
+        }
+        for (int64_t d = n_extent; d < n_row; ++d) {
+            y[d] = -sink;
+        }
+    }
+}
+
+void ggml_compute_forward_inkling(const ggml_compute_params * params, ggml_tensor * dst) {
+    switch (ggml_get_inkling_op(dst)) {
+        case GGML_INKLING_OP_L2_CLIP:
+            ggml_inkling_l2_clip_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_DEPTH_MIX:
+            ggml_inkling_depth_mix_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_CTRL_GATE:
+            ggml_inkling_ctrl_gate_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_CTRL_APPLY:
+            ggml_inkling_ctrl_apply_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_SHORT_CONV:
+            ggml_inkling_short_conv_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_SHORT_CONV_STATE:
+            ggml_inkling_short_conv_state_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_REL_TABLE:
+            ggml_inkling_rel_table_cpu(params, dst);
+            break;
+        case GGML_INKLING_OP_COUNT:
+            GGML_ABORT("fatal error");
+    }
+}
 
 // ggml_compute_forward_dsv4_hc_comb
 

@@ -72,9 +72,10 @@
    the screen. A page that reaches past it gets the full screen, after which this is 100%,
    capped at the screen so it never scrolls; elsewhere the inset is 0 and it is 100% too. */
 @media (display-mode: standalone) {
-	/* the installed app's status bar already sets them apart from the screen's edge */
+	/* the installed app's status bar already sets them apart from the screen's edge; no less than
+	   the sidebar's own 0.5rem, so its logo and the menu key line up where the inset is 0 */
 	:root {
-		--corner-control-top: calc(0.25rem + var(--safe-area-top));
+		--corner-control-top: max(0.5rem, calc(0.25rem + var(--safe-area-top)));
 	}
 
 	html {
@@ -235,6 +236,26 @@
 	.status-bar-edge {
 		height: 0.75rem;
 		background-color: var(--surface-page);
+	}
+
+	/* iOS 26 and later blur the top of an installed app, its fixed bars included, unless they
+	   fill the status bar with a colour instead. They take it from the element under the middle
+	   of the page's top edge, if that is fixed, as wide as the screen, thicker than 10px and has
+	   a background colour. This strip lies over everything, so it is found on every screen, and
+	   paints nothing: its background is clipped to text it does not have. It only works where
+	   the page starts below the status bar (see APPLE_META_TAGS): under a translucent one there
+	   is nothing for iOS to fill, and the blur stays */
+	.installed-app-top-edge {
+		z-index: 2147483647;
+		height: 0.75rem;
+		pointer-events: none;
+		background-color: var(--sidebar-reveal-bg);
+		-webkit-background-clip: text;
+		background-clip: text;
+	}
+
+	html[data-chat-form-sheet] .installed-app-top-edge {
+		background-color: var(--chat-form-sheet-fill);
 	}
 
 	/* The bottom edge's counterpart, which Safari takes for its bottom toolbar the same way:

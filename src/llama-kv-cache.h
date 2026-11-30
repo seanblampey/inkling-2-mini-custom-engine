@@ -251,6 +251,9 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
+    // the positions of the cells, INT32_MIN/2 for the empty cells, only for a single stream
+    void set_input_pos_cells(ggml_tensor * dst) const;
+
     // true if llama_kv_cell_ext holds information that has to survive a state save/restore
     bool has_cell_ext() const;
 
@@ -420,6 +423,8 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    uint32_t get_n_stream() const;
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
@@ -455,6 +460,7 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+    void set_input_pos_cells   (ggml_tensor * dst) const;
 
     // see llama_kv_cache::get_prev_tokens()
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;

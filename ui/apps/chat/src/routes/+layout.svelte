@@ -455,6 +455,11 @@
 	{/if}
 </Tooltip.Provider>
 
+{#if deviceStore.isIOSDevice && deviceStore.isStandalone}
+	<!-- outside the page, which slides aside, so it stays on the screen's top edge -->
+	<div aria-hidden="true" class="installed-app-top-edge fixed inset-x-0 top-0"></div>
+{/if}
+
 <!-- PWA update prompt + version -->
 <div class="fixed right-4 bottom-4 z-9999 flex flex-col items-end gap-1">
 	{#if showBuildVersion && versionStore.build}

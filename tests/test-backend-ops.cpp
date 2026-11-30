@@ -9323,6 +9323,215 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     }
 };
 
+struct test_situ : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool  v;  // gate and up are the halves of one tensor
+    const float beta;
+    const float lb;
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne, v, beta, lb);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SITU";
+    }
+
+    test_situ(std::array<int64_t, 4> ne, bool v, float beta, float lb) : ne(ne), v(v), beta(beta), lb(lb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a;
+        ggml_tensor * b;
+        if (v) {
+            ggml_tensor * ab = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2], ne[3]);
+            a = ggml_view_4d(ctx, ab, ne[0], ne[1], ne[2], ne[3], ab->nb[1], ab->nb[2], ab->nb[3], 0);
+            b = ggml_view_4d(ctx, ab, ne[0], ne[1], ne[2], ne[3], ab->nb[1], ab->nb[2], ab->nb[3], ne[0]*ab->nb[0]);
+        } else {
+            a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+            b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        }
+        ggml_tensor * out = ggml_situ_split(ctx, a, b, beta, lb);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -20.0f, 20.0f);
+        }
+    }
+};
+
+// GGML_OP_INKLING
+struct test_inkling : public test_case {
+    const ggml_inkling_op kind;
+    const int64_t n;
+    const int64_t m;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+    const bool    opt;  // the optional input
+
+    std::string vars() override {
+        return std::string("kind=") + std::to_string((int) kind) + "," + VARS_TO_STR5(n, m, n_tokens, n_seqs, opt);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "INKLING";
+    }
+
+    double max_nmse_err() override {
+        return 5e-7;
+    }
+
+    // the state is written in place, and some inputs are views
+    bool run_whole_graph() override { return kind == GGML_INKLING_OP_SHORT_CONV_STATE; }
+
+    test_inkling(ggml_inkling_op kind, int64_t n, int64_t m, int64_t n_tokens, int64_t n_seqs = 1, bool opt = false)
+        : kind(kind), n(n), m(m), n_tokens(n_tokens), n_seqs(n_seqs), opt(opt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * out = nullptr;
+
+        auto f32 = [&](int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1) {
+            return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne0, ne1, ne2);
+        };
+        // the channels of a wider state, as the model views them
+        auto past = [&](int64_t n_cols, int64_t n_ch) {
+            ggml_tensor * state = f32(n_cols, n_ch + 5, n_seqs);
+            return ggml_view_3d(ctx, state, n_cols, n_ch, n_seqs, state->nb[1], state->nb[2], 3*state->nb[1]);
+        };
+
+        switch (kind) {
+            case GGML_INKLING_OP_L2_CLIP:
+                out = ggml_inkling_l2_clip(ctx, f32(n, m, n_tokens), opt ? f32(n, m) : nullptr, 0.9f*sqrtf(n/3.0f), 1e-6f);
+                break;
+            case GGML_INKLING_OP_DEPTH_MIX:
+                {
+                    // m states, n_seqs queries
+                    std::vector<ggml_tensor *> states;
+                    for (int64_t i = 0; i < m; ++i) {
+                        states.push_back(f32(n, n_tokens));
+                    }
+                    out = ggml_inkling_depth_mix(ctx, f32(n, n_seqs), states.data(), (int) m, 1.0f/sqrtf(n), 1e-6f);
+                } break;
+            case GGML_INKLING_OP_CTRL_GATE:
+                out = ggml_inkling_ctrl_gate(ctx, f32(n, n_tokens), f32(n, n_tokens), f32(2*n, m), 1e-6f);
+                break;
+            case GGML_INKLING_OP_CTRL_APPLY:
+                out = ggml_inkling_ctrl_apply(ctx, f32(n, n_tokens), f32(n, n_tokens), f32(m, n_tokens), f32(m, n), f32(m, n));
+                break;
+            case GGML_INKLING_OP_SHORT_CONV:
+                // m taps
+                out = ggml_inkling_short_conv(ctx, f32(n, n_tokens*n_seqs), past(m - 1, n), f32(m, n), opt ? f32(m*8, n_tokens*n_seqs) : nullptr, 0.4f);
+                break;
+            case GGML_INKLING_OP_SHORT_CONV_STATE:
+                {
+                    const int64_t n_cols = m - 1;
+                    ggml_tensor * s   = f32(n_cols*n + 7, n_seqs + 1);
+                    ggml_tensor * dst = ggml_view_2d(ctx, s, n_cols*n, n_seqs, s->nb[1], s->nb[1] + 4*sizeof(float));
+                    out = ggml_inkling_short_conv_state(ctx, dst, past(n_cols, n), f32(n, n_tokens*n_seqs));
+                } break;
+            case GGML_INKLING_OP_REL_TABLE:
+                // n extent, m heads
+                out = ggml_inkling_rel_table(ctx, f32(16, n), f32(16, m, n_tokens), f32(m, n_tokens));
+                break;
+            case GGML_INKLING_OP_COUNT:
+                GGML_ABORT("fatal error");
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GGML_OP_FLASH_ATTN_EXT with a relative-position bias
+struct test_flash_attn_ext_rel : public test_case {
+    const int64_t hs;
+    const int64_t nh;       // K/V heads
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb;
+    const int64_t n_extent;
+    const ggml_type type_KV;
+    const bool sinks;
+
+    std::string vars() override {
+        return VARS_TO_STR8(hs, nh, gqa, kv, nb, n_extent, type_KV, sinks);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_rel(int64_t hs = 128, int64_t nh = 8, int64_t gqa = 3, int64_t kv = 256, int64_t nb = 1, int64_t n_extent = 64, ggml_type type_KV = GGML_TYPE_F16, bool sinks = true)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_extent(n_extent), type_KV(type_KV), sinks(sinks) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, 1);
+        ggml_set_name(q, "q");
+
+        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, kv);
+        ggml_tensor * v0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, kv);
+        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+
+        ggml_tensor * m = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv, nb, 1);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_extent + 1, nh*gqa, nb);
+        ggml_set_name(t, "table");
+        ggml_tensor * pq = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, nb);
+        ggml_set_name(pq, "pos_q");
+        ggml_tensor * pk = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv);
+        ggml_set_name(pk, "pos_kv");
+
+        ggml_tensor * s = nullptr;
+        if (sinks) {
+            s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, q->ne[2]);
+            ggml_set_name(s, "s");
+        }
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_set_rel_bias(out, t, pq, pk);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "pos_q") == 0) {
+                std::vector<int32_t> data(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; ++i) {
+                    data[i] = (int32_t) (kv - nb + i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "pos_kv") == 0) {
+                // some empty cells and some cells in the future
+                std::vector<int32_t> data(t->ne[0]);
+                for (int64_t i = 0; i < t->ne[0]; ++i) {
+                    data[i] = i % 7 == 3 ? INT32_MIN/2 : (int32_t) (i % 5 == 4 ? kv + i : i);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                init_tensor_kq_mask(t);
+            } else if (strcmp(t->name, "s") == 0) {
+                init_tensor_uniform(t, -10.0f, 10.0f);
+            } else if (strcmp(t->name, "table") == 0) {
+                init_tensor_uniform(t, -3.0f, 3.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -10903,11 +11112,48 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
     }
 
+    for (bool v : {false, true}) {
+        for (float lb : {0.0f, 3.0f}) {
+            test_cases.emplace_back(new test_situ({128, 2, 2, 2}, v, 2.0f, lb));
+            test_cases.emplace_back(new test_situ({1152, 8, 3, 1}, v, 2.0f, lb));
+        }
+    }
+
+    // fused Inkling ops
+    for (int64_t n_tokens : {1, 2, 17, 300}) {
+        for (bool opt : {false, true}) {
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_L2_CLIP, 128, 24, n_tokens, 1, opt));
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_L2_CLIP,  16, 24, n_tokens, 1, opt));
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_L2_CLIP,  77,  5, n_tokens, 1, opt));
+        }
+        for (int64_t n_states : {1, 2, 5, 8}) {
+            for (int64_t n_query : {1, 3, 24}) {
+                test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_DEPTH_MIX, 2304, n_states, n_tokens, n_query));
+            }
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_DEPTH_MIX, 100, n_states, n_tokens, 2));
+        }
+        test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_CTRL_GATE,  2304, 64, n_tokens));
+        test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_CTRL_GATE,   100,  7, n_tokens));
+        test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_CTRL_APPLY, 2304, 64, n_tokens));
+        test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_CTRL_APPLY,  100,  8, n_tokens));
+        for (int64_t n_seqs : {1, 3}) {
+            for (bool opt : {false, true}) {
+                test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_SHORT_CONV, 1024, 4, n_tokens, n_seqs, opt));
+                test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_SHORT_CONV,   40, 2, n_tokens, n_seqs, opt));
+            }
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_SHORT_CONV, 2304, 4, n_tokens, n_seqs));
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_SHORT_CONV_STATE, 2304, 4, n_tokens, n_seqs));
+            test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_SHORT_CONV_STATE,   33, 6, n_tokens, n_seqs));
+        }
+        test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_REL_TABLE, 1024, 24, n_tokens));
+        test_cases.emplace_back(new test_inkling(GGML_INKLING_OP_REL_TABLE,   65,  5, n_tokens));
+    }
+
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
             for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
-                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP) {
+                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP || op == GGML_GLU_OP_SITU) {
                     continue;
                 }
 
@@ -13304,6 +13550,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    for (int64_t kv : { 1, 63, 256, 1000 }) {
+        for (int64_t nb : { 1, 3, 9, 32, 64 }) {
+            for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+                test_cases.emplace_back(new test_flash_attn_ext_rel(128, 8, 3, kv, nb, 64, type_KV));
+                test_cases.emplace_back(new test_flash_attn_ext_rel(64, 4, 1, kv, nb, 64, type_KV));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_rel(128, 8, 3, 2048, 1, 1024, GGML_TYPE_Q8_0, false));
+    test_cases.emplace_back(new test_flash_attn_ext_rel(128, 8, 3, 2048, 128, 1024, GGML_TYPE_Q8_0, true));
+    test_cases.emplace_back(new test_flash_attn_ext_rel(128, 8, 3, 4096, 300, 1024, GGML_TYPE_F16, true));
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

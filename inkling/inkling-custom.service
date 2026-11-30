@@ -1,0 +1,13 @@
+[Unit]
+Description=Inkling 2 Mini on the custom llama.cpp engine (web UI + API on the tailnet, port 8080)
+After=network-online.target tailscaled.service
+RequiresMountsFor=/mnt/models
+
+[Service]
+Type=simple
+ExecStart=%h/inkling_2_mini_custom_engine/run-server.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

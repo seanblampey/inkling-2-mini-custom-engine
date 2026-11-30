@@ -1,0 +1,39 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_ch;
+    uint n_cols;
+    uint n_seq_tokens;
+    uint p_offset;
+    uint p_nb2;
+    uint c_offset;
+    uint d_offset;
+    uint d_nb1;
+} p;
+
+layout(binding = 0, std430) readonly  buffer P { float data_p[]; };
+layout(binding = 1, std430) readonly  buffer C { float data_c[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint ic = gl_GlobalInvocationID.x;
+    if (ic >= p.n_ch) {
+        return;
+    }
+
+    const uint is = gl_WorkGroupID.y;
+
+    const uint co  = p.c_offset + is * p.n_seq_tokens * p.n_ch + ic;
+    const uint po  = p.p_offset + is * p.p_nb2 + ic * p.n_cols;
+    const uint dst = p.d_offset + is * p.d_nb1 + ic * p.n_cols;
+
+    for (uint j = 0; j < p.n_cols; ++j) {
+        const int it = int(p.n_seq_tokens) - int(p.n_cols) + int(j);
+        data_d[dst + j] = it >= 0 ? data_c[co + uint(it) * p.n_ch] : data_p[po + uint(int(p.n_cols) + it)];
+    }
+}

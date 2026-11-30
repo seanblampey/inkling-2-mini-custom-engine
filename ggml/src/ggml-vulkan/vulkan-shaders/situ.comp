@@ -1,0 +1,15 @@
+#version 450
+
+#include "glu_head.glsl"
+
+float tanh_(const float x) {
+    return 1.0f - 2.0f / (exp(2.0f * x) + 1.0f);
+}
+
+// alpha is beta, limit is the linear beta
+float op(float a, float b) {
+    const float act = p.alpha * tanh_(a / p.alpha) / (1.0f + exp(-a));
+    return act * (p.limit > 0.0f ? p.limit * tanh_(b / p.limit) : b);
+}
+
+#include "glu_main.glsl"

@@ -42,6 +42,18 @@ function press(container: HTMLElement) {
 	container.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
 }
 
+/** A finger dragging the page down, which scrolls it up. */
+function swipeDown(container: HTMLElement) {
+	for (const [type, clientY] of [
+		['touchstart', 100],
+		['touchmove', 140]
+	] as const) {
+		const touch = new Touch({ clientX: 100, clientY, identifier: 1, target: container });
+
+		container.dispatchEvent(new TouchEvent(type, { bubbles: true, touches: [touch] }));
+	}
+}
+
 async function resizeObserved() {
 	// ResizeObserver reports in the next rendering steps
 	await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -72,6 +84,101 @@ describe('StickToBottom', () => {
 		form.style.height = '350px';
 		await resizeObserved();
 
+		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
+	});
+
+	it('keeps following when changing content moves the viewport up', async () => {
+		const { container, content, stick } = setup();
+
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.handleScroll();
+
+		// a block collapses and the next one grows the page before the scroll event
+		content.style.height = '600px';
+		expect(distanceFromBottom(container)).toBe(0);
+		content.style.height = '1000px';
+		stick.handleScroll();
+		expect(stick.stick).toBe(true);
+
+		await resizeObserved();
+		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
+	});
+
+	it('returns to the bottom when changing content ends at the height it had', async () => {
+		const { container, content, stick } = setup();
+
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.handleScroll();
+
+		content.style.height = '600px';
+		expect(distanceFromBottom(container)).toBe(0);
+		content.style.height = '900px';
+		stick.handleScroll();
+		await resizeObserved();
+		await resizeObserved();
+
+		expect(stick.stick).toBe(true);
+		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
+	});
+
+	it.each([
+		['a swipe', (el: HTMLElement) => swipeDown(el)],
+		['the wheel', (el: HTMLElement) => el.dispatchEvent(new WheelEvent('wheel', { deltaY: -10 }))],
+		[
+			'a key',
+			(el: HTMLElement) => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp' }))
+		]
+	])('lets go on %s while the content changes', async (_, input) => {
+		const { container, content, stick } = setup();
+
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.handleScroll();
+
+		input(container);
+		container.scrollTop -= 10;
+		stick.handleScroll();
+
+		expect(stick.stick).toBe(false);
+	});
+
+	it('lets go on a run of moves up while the content changes', async () => {
+		const { container, content, stick } = setup();
+
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.handleScroll();
+
+		for (let i = 0; i < 3; i++) {
+			container.scrollTop -= 40;
+			stick.handleScroll();
+		}
+
+		expect(stick.stick).toBe(false);
+	});
+
+	it('follows again once asked for the bottom right after a swipe', async () => {
+		const { container, content, stick } = setup();
+
+		content.style.height = '900px';
+		await resizeObserved();
+		stick.handleScroll();
+
+		swipeDown(container);
+		container.scrollTop -= 400;
+		stick.handleScroll();
+		stick.scrollToBottom();
+		stick.handleScroll();
+
+		content.style.height = '600px';
+		expect(distanceFromBottom(container)).toBe(0);
+		content.style.height = '1000px';
+		stick.handleScroll();
+		await resizeObserved();
+
+		expect(stick.stick).toBe(true);
 		expect(distanceFromBottom(container)).toBeLessThanOrEqual(1);
 	});
 

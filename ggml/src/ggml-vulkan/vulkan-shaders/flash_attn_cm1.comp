@@ -231,7 +231,7 @@ void main() {
                 continue;
             }
             // Only load if the block is not all zeros
-            if (mask_opt_bits != MASK_OPT_ALL_ZERO) {
+            if (REL_BIAS || mask_opt_bits != MASK_OPT_ALL_ZERO) {
                 bool nem1_bounds_check = !(p.gqa_ratio > 1) && (p.nem1 % Br) != 0;
 
                 float max_mask = NEG_FLT_MAX_OVER_2;
@@ -274,6 +274,9 @@ void main() {
                                 max_mask = max(max_mask, float(m[0]));
                             } else {
                                 m = f16vec4(0.0);
+                            }
+                            if (REL_BIAS) {
+                                m += f16vec4(fa_rel_bias(r * 4, kcol), fa_rel_bias(r * 4 + 1, kcol), fa_rel_bias(r * 4 + 2, kcol), fa_rel_bias(r * 4 + 3, kcol));
                             }
                             mask_cache[idx / WorkGroupSize] = m;
                         } else if (USE_SPARSE) {
@@ -416,7 +419,7 @@ void main() {
             barrier();
         }
 
-        if (MASK_ENABLE && mask_opt_bits != MASK_OPT_ALL_ZERO) {
+        if (MASK_ENABLE && (REL_BIAS || mask_opt_bits != MASK_OPT_ALL_ZERO)) {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * Br / 4; idx += gl_WorkGroupSize.x) {
                 uint32_t c = (idx + tid) / (Br / 4);
                 uint32_t r = (idx + tid) % (Br / 4);

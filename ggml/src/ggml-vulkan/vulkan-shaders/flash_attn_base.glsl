@@ -30,6 +30,8 @@ const bool Q_IN_REGS       = (Flags & 32) != 0;
 // coopmat1: subgroups own Q rows, O in coopmat accumulators. K/V staged in LDS, or loaded from global memory with FLIP_DIRECT.
 const bool FLIP            = (Flags & 64) != 0;
 const bool FLIP_DIRECT     = (Flags & 128) != 0;
+// Relative-position bias: binding 8 table, 9 query positions, 10 cell positions; m1 holds the number of rows of the table.
+const bool REL_BIAS        = (Flags & 256) != 0;
 
 // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
 const uint32_t HSK_pad = (HSK + 15) & ~15;
@@ -89,6 +91,10 @@ layout (binding = 5) writeonly buffer OV4 {D_TYPEV4 data_ov4[];};
 layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 
 layout (binding = 7) readonly buffer SP {int32_t data_sparse[];};
+
+layout (binding = 8) readonly buffer RT {float data_rel[];};
+layout (binding = 9) readonly buffer RQ {int32_t data_rel_pos_q[];};
+layout (binding = 10) readonly buffer RK {int32_t data_rel_pos_kv[];};
 
 // Use -FLT_MAX/2 rather than -inf to reduce the possibility of NaNs, e.g. when computing Mold-M.
 #define NEG_FLT_MAX_OVER_2 uintBitsToFloat(0xFEFFFFFF)
@@ -233,6 +239,28 @@ void init_indices()
         start_j = min(split_k_index * per_blocks, total_blocks);
         end_j   = min((split_k_index + 1) * per_blocks, total_blocks);
     }
+}
+
+// Relative-position bias of tile row r and a K/V column. GQA rows are heads of one query, others are queries of one head.
+float fa_rel_bias(const in uint r, const in uint kv_col) {
+    uint token, head;
+    if (p.gqa_ratio > 1) {
+        if (r >= N) {
+            return 0.0;
+        }
+        token = gqa_iq1;
+        head  = iq2 + r;
+    } else {
+        token = i * Br + r;
+        head  = iq2;
+        if (token >= N) {
+            return 0.0;
+        }
+    }
+    const uint n_rel = floatBitsToUint(p.m1);
+    const int  d     = data_rel_pos_q[token] - data_rel_pos_kv[kv_col];
+    const uint idx   = (d >= 0 && d < int(n_rel) - 1) ? uint(d) : n_rel - 1;
+    return data_rel[(token * p.neq2 + head) * n_rel + idx];
 }
 
 // Resolve a linear KV slot to a real column; false for inactive (sparse padding/-1, or dense OOB).

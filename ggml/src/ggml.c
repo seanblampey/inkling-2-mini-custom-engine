@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "INKLING",
 
     "UNARY",
 
@@ -1118,7 +1119,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1214,6 +1215,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "inkling(x)",
 
     "unary(x)",
 
@@ -1233,7 +1235,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -1272,9 +1274,22 @@ static const char * GGML_GLU_OP_NAME[GGML_GLU_OP_COUNT] = {
     "GEGLU_ERF",
     "GEGLU_QUICK",
     "SWIGLU_CLAMP",
+    "SITU",
 };
 
-static_assert(GGML_GLU_OP_COUNT == 7, "GGML_GLU_OP_COUNT != 7");
+static_assert(GGML_GLU_OP_COUNT == 8, "GGML_GLU_OP_COUNT != 8");
+
+static const char * GGML_INKLING_OP_NAME[GGML_INKLING_OP_COUNT] = {
+    "INKLING_L2_CLIP",
+    "INKLING_DEPTH_MIX",
+    "INKLING_CTRL_GATE",
+    "INKLING_CTRL_APPLY",
+    "INKLING_SHORT_CONV",
+    "INKLING_SHORT_CONV_STATE",
+    "INKLING_REL_TABLE",
+};
+
+static_assert(GGML_INKLING_OP_COUNT == 7, "GGML_INKLING_OP_COUNT != 7");
 
 static_assert(sizeof(struct ggml_object)%GGML_MEM_ALIGN == 0, "ggml_object size must be a multiple of GGML_MEM_ALIGN");
 static_assert(sizeof(struct ggml_tensor)%GGML_MEM_ALIGN == 0, "ggml_tensor size must be a multiple of GGML_MEM_ALIGN");
@@ -1396,6 +1411,9 @@ const char * ggml_op_desc(const struct ggml_tensor * t) {
     if (t->op == GGML_OP_GLU) {
         enum ggml_glu_op gop = ggml_get_glu_op(t);
         return ggml_glu_op_name(gop);
+    }
+    if (t->op == GGML_OP_INKLING) {
+        return GGML_INKLING_OP_NAME[ggml_get_inkling_op(t)];
     }
     return ggml_op_name(t->op);
 }
@@ -3124,6 +3142,209 @@ struct ggml_tensor * ggml_swiglu_clamp(
     ggml_set_op_params_f32(result, 3, limit);
 
     return result;
+}
+
+struct ggml_tensor * ggml_situ_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 beta,
+        float                 lb) {
+    struct ggml_tensor * result = ggml_glu_impl(ctx, a, b, GGML_GLU_OP_SITU, false);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, lb);
+
+    return result;
+}
+
+// ggml_inkling
+
+static struct ggml_tensor * ggml_inkling_init(struct ggml_tensor * result, enum ggml_inkling_op op) {
+    result->op = GGML_OP_INKLING;
+    ggml_set_op_params_i32(result, 0, (int32_t) op);
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_l2_clip(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * scale,
+        float                 threshold,
+        float                 eps) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a));
+    GGML_ASSERT(!scale || (scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
+                           scale->ne[0] == a->ne[0] && scale->ne[1] == a->ne[1] && scale->ne[2] == 1 && scale->ne[3] == 1));
+
+    struct ggml_tensor * result = ggml_inkling_init(ggml_dup_tensor(ctx, a), GGML_INKLING_OP_L2_CLIP);
+    ggml_set_op_params_f32(result, 1, threshold);
+    ggml_set_op_params_f32(result, 2, eps);
+    result->src[0] = a;
+    result->src[1] = scale;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_depth_mix(
+        struct ggml_context *  ctx,
+        struct ggml_tensor  *  query,
+        struct ggml_tensor  ** states,
+        int                    n_states,
+        float                  scale,
+        float                  eps) {
+    GGML_ASSERT(n_states > 0 && n_states <= GGML_MAX_SRC - 1);
+    GGML_ASSERT(query->type == GGML_TYPE_F32 && ggml_is_contiguous(query));
+    GGML_ASSERT(query->ne[2] == 1 && query->ne[3] == 1);
+
+    const int64_t n_embd   = states[0]->ne[0];
+    const int64_t n_tokens = states[0]->ne[1];
+
+    for (int i = 0; i < n_states; ++i) {
+        GGML_ASSERT(states[i]->type == GGML_TYPE_F32 && ggml_is_contiguous(states[i]));
+        GGML_ASSERT(states[i]->ne[0] == n_embd && states[i]->ne[1] == n_tokens);
+        GGML_ASSERT(states[i]->ne[2] == 1 && states[i]->ne[3] == 1);
+    }
+    GGML_ASSERT(query->ne[0] == n_embd);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_tokens, query->ne[1]);
+    result = ggml_inkling_init(result, GGML_INKLING_OP_DEPTH_MIX);
+    ggml_set_op_params_f32(result, 1, scale);
+    ggml_set_op_params_f32(result, 2, eps);
+    result->src[0] = query;
+    for (int i = 0; i < n_states; ++i) {
+        result->src[i + 1] = states[i];
+    }
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_ctrl_gate(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * message,
+        struct ggml_tensor  * down,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32 && down->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(cur, message));
+    GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(message) && ggml_is_contiguous(down));
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(down->ne[0] == 2*cur->ne[0] && down->ne[2] == 1 && down->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, down->ne[1], cur->ne[1]);
+    result = ggml_inkling_init(result, GGML_INKLING_OP_CTRL_GATE);
+    ggml_set_op_params_f32(result, 1, eps);
+    result->src[0] = cur;
+    result->src[1] = message;
+    result->src[2] = down;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_ctrl_apply(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * message,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * gain,
+        struct ggml_tensor  * forget) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(gain->type == GGML_TYPE_F32 && forget->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(cur, message));
+    GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(message) && ggml_is_contiguous(gate));
+    GGML_ASSERT(ggml_is_contiguous(gain) && ggml_is_contiguous(forget));
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(gain->ne[1] == cur->ne[0] && ggml_are_same_shape(gain, forget));
+    GGML_ASSERT(gate->ne[0] == gain->ne[0] && gate->ne[1] == cur->ne[1]);
+
+    struct ggml_tensor * result = ggml_inkling_init(ggml_dup_tensor(ctx, cur), GGML_INKLING_OP_CTRL_APPLY);
+    result->src[0] = cur;
+    result->src[1] = message;
+    result->src[2] = gate;
+    result->src[3] = gain;
+    result->src[4] = forget;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_short_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * dynamic,
+        float                 factor) {
+    const int64_t n_conv = weight->ne[0];
+    const int64_t n_ch   = cur->ne[0];
+
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && past->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(cur) && ggml_is_contiguous(weight));
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(n_conv >= 2);
+    GGML_ASSERT(weight->ne[1] == n_ch && weight->ne[2] == 1 && weight->ne[3] == 1);
+    GGML_ASSERT(past->ne[0] == n_conv - 1 && past->ne[1] == n_ch && past->ne[3] == 1);
+    GGML_ASSERT(past->nb[0] == sizeof(float) && past->nb[1] == (size_t) (n_conv - 1)*sizeof(float));
+    GGML_ASSERT(cur->ne[1] % past->ne[2] == 0);
+    if (dynamic) {
+        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && ggml_is_contiguous(dynamic));
+        GGML_ASSERT(dynamic->ne[0] % n_conv == 0 && n_ch % (dynamic->ne[0]/n_conv) == 0);
+        GGML_ASSERT(dynamic->ne[1] == cur->ne[1] && dynamic->ne[2] == 1 && dynamic->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_inkling_init(ggml_dup_tensor(ctx, cur), GGML_INKLING_OP_SHORT_CONV);
+    ggml_set_op_params_f32(result, 1, factor);
+    result->src[0] = cur;
+    result->src[1] = past;
+    result->src[2] = weight;
+    result->src[3] = dynamic;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_short_conv_state(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * dst,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur) {
+    const int64_t n_cols = past->ne[0];
+    const int64_t n_ch   = past->ne[1];
+    const int64_t n_seqs = past->ne[2];
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(cur->ne[0] == n_ch && cur->ne[1] % n_seqs == 0 && cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(dst->ne[0] == n_cols*n_ch && dst->ne[1] == n_seqs && dst->ne[2] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(past->nb[0] == sizeof(float) && past->nb[1] == (size_t) n_cols*sizeof(float) && past->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_inkling_init(ggml_view_tensor(ctx, dst), GGML_INKLING_OP_SHORT_CONV_STATE);
+    result->src[0] = dst;
+    result->src[1] = past;
+    result->src[2] = cur;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_inkling_rel_table(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * sinks) {
+    GGML_ASSERT(bias->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && sinks->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(bias) && ggml_is_contiguous(r) && ggml_is_contiguous(sinks));
+    GGML_ASSERT(bias->ne[2] == 1 && bias->ne[3] == 1 && r->ne[3] == 1);
+    GGML_ASSERT(bias->ne[0] == r->ne[0]);
+    GGML_ASSERT(sinks->ne[0] == r->ne[1] && sinks->ne[1] == r->ne[2] && sinks->ne[2] == 1 && sinks->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bias->ne[1] + 1, r->ne[1], r->ne[2]);
+    result = ggml_inkling_init(result, GGML_INKLING_OP_REL_TABLE);
+    result->src[0] = bias;
+    result->src[1] = r;
+    result->src[2] = sinks;
+
+    return result;
+}
+
+enum ggml_inkling_op ggml_get_inkling_op(const struct ggml_tensor * tensor) {
+    GGML_ASSERT(tensor->op == GGML_OP_INKLING);
+    return (enum ggml_inkling_op) ggml_get_op_params_i32(tensor, 0);
 }
 
 // ggml_norm
@@ -5524,6 +5745,30 @@ void ggml_flash_attn_ext_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+}
+
+void ggml_flash_attn_ext_set_rel_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * table,
+        struct ggml_tensor * pos_q,
+        struct ggml_tensor * pos_kv) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[5] == NULL);
+    GGML_ASSERT(a->src[6] == NULL);
+
+    const struct ggml_tensor * q = a->src[0];
+    const struct ggml_tensor * k = a->src[1];
+
+    GGML_ASSERT(q->ne[3] == 1);
+    GGML_ASSERT(a->src[3] && a->src[3]->ne[2] == 1 && a->src[3]->ne[3] == 1);
+    GGML_ASSERT(table->type  == GGML_TYPE_F32 && table->ne[0] >= 2 && table->ne[1] == q->ne[2] && table->ne[2] == q->ne[1] && table->ne[3] == 1);
+    GGML_ASSERT(ggml_is_contiguous(table));
+    GGML_ASSERT(pos_q->type  == GGML_TYPE_I32 && ggml_nelements(pos_q)  == q->ne[1]);
+    GGML_ASSERT(pos_kv->type == GGML_TYPE_I32 && ggml_nelements(pos_kv) == k->ne[1]);
+
+    a->src[6] = table;
+    a->src[7] = pos_q;
+    a->src[8] = pos_kv;
 }
 
 // ggml_flash_attn_back

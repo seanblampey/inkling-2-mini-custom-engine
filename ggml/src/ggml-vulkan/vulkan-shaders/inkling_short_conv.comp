@@ -1,0 +1,57 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool DYNAMIC = false;
+
+layout(push_constant) uniform parameter
+{
+    uint n_ch;
+    uint n_conv;
+    uint n_seq_tokens;
+    uint n_head;
+    uint c_offset;
+    uint p_offset;
+    uint p_nb2;
+    uint w_offset;
+    uint y_offset;
+    uint d_offset;
+    float factor;
+} p;
+
+layout(binding = 0, std430) readonly  buffer C { float data_c[]; };
+layout(binding = 1, std430) readonly  buffer P { float data_p[]; };
+layout(binding = 2, std430) readonly  buffer W { float data_w[]; };
+layout(binding = 3, std430) readonly  buffer Y { float data_y[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint ic = gl_GlobalInvocationID.x;
+    if (ic >= p.n_ch) {
+        return;
+    }
+
+    const uint ir  = gl_WorkGroupID.y;
+    const uint is  = ir / p.n_seq_tokens;
+    const uint it  = ir % p.n_seq_tokens;
+    const uint nc1 = p.n_conv - 1;
+
+    const uint co = p.c_offset + is * p.n_seq_tokens * p.n_ch;
+    const uint po = p.p_offset + is * p.p_nb2 + ic * nc1;
+    const uint wo = p.w_offset + ic * p.n_conv;
+    const uint yo = p.y_offset + ir * p.n_conv * p.n_head + (DYNAMIC ? (ic / (p.n_ch / p.n_head)) * p.n_conv : 0);
+
+    float sum = 0.0f;
+    for (uint lag = 0; lag < p.n_conv; ++lag) {
+        const float x = it >= lag ? data_c[co + (it - lag) * p.n_ch + ic] : data_p[po + nc1 + it - lag];
+        float w = data_w[wo + nc1 - lag];
+        if (DYNAMIC) {
+            w += data_y[yo + lag];
+        }
+        sum += x * w;
+    }
+
+    data_d[p.d_offset + ir * p.n_ch + ic] = p.factor * (data_c[co + it * p.n_ch + ic] + sum);
+}

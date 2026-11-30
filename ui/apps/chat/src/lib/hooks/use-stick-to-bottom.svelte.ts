@@ -11,8 +11,8 @@
  * Given a `pin` at the end of the content, browsers with scroll anchoring
  * follow on their own: while sticking, the pin is the only anchor (see
  * `[data-stick-to-bottom]` in app.css), so every layout keeps it in place.
- * WebKit has no `overflow-anchor`, so there a resize observer writes the
- * scroll position instead, before the frame is painted.
+ * Browsers without `overflow-anchor` (older WebKit) get a resize observer that writes
+ * the scroll position instead, before the frame is painted.
  */
 
 import { untrack } from 'svelte';
@@ -26,6 +26,14 @@ const FAR_FROM_BOTTOM_PX = 240;
  * opening a preview), so it must not drag the viewport down with it.
  */
 const INTERACTION_GRACE_MS = 400;
+/** A move up this soon after the reader's own input (a swipe, the wheel, a key) is theirs. */
+const READER_INPUT_MS = 500;
+/** How long the content counts as changing after its height last changed. */
+const CONTENT_SETTLE_MS = 500;
+/** Moves up in as many frames that are the reader's even without input the page can see. */
+const READER_MOVES_UP = 3;
+/** How far a finger drags the page down before it counts, past the jitter of a tap. */
+const SWIPE_SLOP_PX = 3;
 /** Set on the scroller while the pin is its only scroll anchor. */
 const STICK_ATTRIBUTE = 'data-stick-to-bottom';
 const NATIVE_ANCHORING = typeof CSS !== 'undefined' && CSS.supports('overflow-anchor', 'none');
@@ -39,22 +47,68 @@ export class StickToBottom {
 	stick = $state(true);
 
 	private container: HTMLElement | undefined;
+	private contentChangedAt = -Infinity;
 	private enabled = true;
 	private graceTimer: ReturnType<typeof setTimeout> | undefined;
 	private lastScrollHeight = 0;
 	private lastScrollTop = 0;
+	private markKey = (event: KeyboardEvent): void => {
+		const target = event.target as HTMLElement | null;
+
+		// there the keys move the caret
+		if (target?.isContentEditable || target?.matches?.('input, textarea, select')) return;
+
+		if (
+			event.key === 'ArrowUp' ||
+			event.key === 'Home' ||
+			event.key === 'PageUp' ||
+			(event.key === ' ' && event.shiftKey)
+		) {
+			this.readerInputAt = performance.now();
+		}
+	};
 	private markPressed = (): void => {
 		this.pressedAt = performance.now();
 		this.syncAnchor();
 		clearTimeout(this.graceTimer);
 		this.graceTimer = setTimeout(() => this.syncAnchor(), INTERACTION_GRACE_MS);
 	};
+	private markTouchMove = (event: TouchEvent): void => {
+		if (event.touches.length !== 1) return;
+
+		const { clientX, clientY } = event.touches[0];
+		const down = clientY - this.touchY;
+
+		if (down > SWIPE_SLOP_PX && down > Math.abs(clientX - this.touchX)) {
+			this.readerInputAt = performance.now();
+		} else if (down > 0) {
+			return;
+		}
+
+		// from the finger's last turning point, so a swipe that reverses counts too
+		this.touchX = clientX;
+		this.touchY = clientY;
+	};
+	private markTouchStart = (event: TouchEvent): void => {
+		this.touchX = event.touches[0].clientX;
+		this.touchY = event.touches[0].clientY;
+	};
+	private markWheel = (event: WheelEvent): void => {
+		if (event.deltaY < 0 && !event.ctrlKey) this.readerInputAt = performance.now();
+	};
+	/** Moves up in a row that neither input nor still content explains, see measure(). */
+	private movesUp = 0;
 	private native = false;
 	private observer: ResizeObserver | null = null;
 
 	// -Infinity, not 0: performance.now() starts at page load, so 0 would read
 	// as a press during the first moments after a refresh, when a chat lands
 	private pressedAt = -Infinity;
+	private readerInputAt = -Infinity;
+	private seenHeight = 0;
+	private settleFrame = 0;
+	private touchX = 0;
+	private touchY = 0;
 
 	/**
 	 * Binds the scroller and the element whose growth should be followed.
@@ -81,7 +135,18 @@ export class StickToBottom {
 			capture: true,
 			passive: true
 		});
+		container.addEventListener('keydown', this.markKey, { capture: true, passive: true });
+		container.addEventListener('touchmove', this.markTouchMove, {
+			capture: true,
+			passive: true
+		});
+		container.addEventListener('touchstart', this.markTouchStart, {
+			capture: true,
+			passive: true
+		});
+		container.addEventListener('wheel', this.markWheel, { capture: true, passive: true });
 
+		this.seenHeight = container.scrollHeight;
 		this.lastScrollHeight = container.scrollHeight;
 		this.lastScrollTop = container.scrollTop;
 		// untracked: callers attach from an effect, and reading the state here
@@ -93,7 +158,13 @@ export class StickToBottom {
 		this.observer?.disconnect();
 		this.observer = null;
 		clearTimeout(this.graceTimer);
+		cancelAnimationFrame(this.settleFrame);
+		this.movesUp = 0;
 		this.container?.removeEventListener('pointerdown', this.markPressed, { capture: true });
+		this.container?.removeEventListener('keydown', this.markKey, { capture: true });
+		this.container?.removeEventListener('touchmove', this.markTouchMove, { capture: true });
+		this.container?.removeEventListener('touchstart', this.markTouchStart, { capture: true });
+		this.container?.removeEventListener('wheel', this.markWheel, { capture: true });
 		this.container?.removeAttribute(STICK_ATTRIBUTE);
 		this.container = undefined;
 	}
@@ -128,6 +199,8 @@ export class StickToBottom {
 		// asking for the bottom outranks the press that led here (a sidebar row,
 		// the send button), so the growth that follows is followed
 		this.pressedAt = -Infinity;
+		this.readerInputAt = -Infinity;
+		this.movesUp = 0;
 		this.syncAnchor();
 	}
 
@@ -156,9 +229,13 @@ export class StickToBottom {
 
 		if (!el) return;
 
+		this.noteHeight(el);
+
 		const pressedRecently =
 			!ignoreGrace && performance.now() - this.pressedAt < INTERACTION_GRACE_MS;
 		const atBottom = this.distanceFromBottom(el) <= AT_BOTTOM_PX;
+
+		if (this.enabled && this.stick && !pressedRecently) this.movesUp = 0;
 
 		// with native anchoring the pin already held the bottom; write only when
 		// it could not, e.g. once it went offscreen during an interaction grace
@@ -175,13 +252,34 @@ export class StickToBottom {
 	}
 
 	/**
+	 * A move up is the reader's if their input explains it, or if the content is still.
+	 * While it changes, the browser moves the viewport up as well: content that shrinks and
+	 * grows again before the scroll event (a block collapsing as the next one streams in, a
+	 * message rebuilt around its tool calls) clamps it, and reads as a move up without
+	 * shrinkage by then. Such a move stands alone and follow() undoes it in the same frame,
+	 * so a run of them is the reader too, by means the page cannot see: the scrollbar, the
+	 * status bar, a script that scrolls to a block.
+	 */
+	private isReaderMove(): boolean {
+		const now = performance.now();
+
+		if (now - this.readerInputAt < READER_INPUT_MS) return true;
+
+		if (now - this.contentChangedAt > CONTENT_SETTLE_MS) return true;
+
+		this.movesUp++;
+
+		return this.movesUp >= READER_MOVES_UP;
+	}
+
+	/**
 	 * Only the reader moving up stops following. Following only ever moves the
-	 * viewport down, and content shrinking lowers scrollHeight, so moving up
-	 * without shrinkage is the reader. It releases right away, even inside
+	 * viewport down, and content shrinking lowers scrollHeight, so only moving up
+	 * without shrinkage can be the reader. It releases right away, even inside
 	 * AT_BOTTOM_PX: a trackpad or smooth wheel scrolls in smaller steps, and
 	 * staying stuck would snap each of them back while a response streams.
 	 * The landing jump, anchoring adjustments and clamping must not unstick a
-	 * reader who never touched the page, and none of them moves up that way.
+	 * reader who never touched the page, see isReaderMove().
 	 */
 	private measure(): void {
 		const el = this.container;
@@ -192,18 +290,43 @@ export class StickToBottom {
 		const height = el.scrollHeight;
 		const distance = this.distanceFromBottom(el);
 
+		this.noteHeight(el);
 		this.atBottom = distance <= AT_BOTTOM_PX;
 		this.farFromBottom = distance > FAR_FROM_BOTTOM_PX;
 
 		if (top < this.lastScrollTop && height >= this.lastScrollHeight) {
-			this.stick = false;
+			if (!this.stick || this.isReaderMove()) {
+				this.stick = false;
+			} else {
+				this.settle();
+			}
 		} else if (this.atBottom) {
 			this.stick = true;
 		}
 
+		if (top > this.lastScrollTop) this.movesUp = 0;
+
 		this.lastScrollHeight = height;
 		this.lastScrollTop = top;
 		this.syncAnchor();
+	}
+
+	private noteHeight(el: HTMLElement): void {
+		if (el.scrollHeight === this.seenHeight) return;
+
+		this.seenHeight = el.scrollHeight;
+		this.contentChangedAt = performance.now();
+	}
+
+	/** Back to the bottom once a move up stood alone, if no growth took it there already. */
+	private settle(): void {
+		cancelAnimationFrame(this.settleFrame);
+		this.settleFrame = requestAnimationFrame(() => {
+			this.settleFrame = requestAnimationFrame(() => {
+				this.movesUp = 0;
+				this.follow();
+			});
+		});
 	}
 
 	/** The pin anchors only while following, so a reader who scrolled up keeps their rows anchored. */

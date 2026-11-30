@@ -7,13 +7,22 @@ int llama_model_inkling2_loop::layer_phys(int il) const {
 void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     llama_model_inkling2::load_arch_hparams(ml);
 
-    ml.get_key(LLM_KV_LOOP_START,     core_start);
-    ml.get_key(LLM_KV_LOOP_END,       core_end);
-    ml.get_key(LLM_KV_LOOP_COUNT,     n_passes);
+    expanded = ml.get_key(LLM_KV_NUM_LOOPS, n_passes, false);
+    if (expanded) {
+        ml.get_key(LLM_KV_LOOP_CORE_START, core_start);
+        ml.get_key(LLM_KV_LOOP_CORE_END,   core_end);
+    } else {
+        ml.get_key(LLM_KV_LOOP_START,   core_start);
+        ml.get_key(LLM_KV_LOOP_END,     core_end);
+        ml.get_key(LLM_KV_LOOP_COUNT,   n_passes);
+        ml.get_key(LLM_KV_LOOP_VARYING, varying, false);
+    }
     ml.get_key(LLM_KV_LOOP_GATE_RANK, gate_rank);
-    ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
 
     n_phys = hparams.n_layer();
+    if (expanded && core_start < core_end && (uint64_t) n_passes*(core_end - core_start) <= (uint64_t) n_phys) {
+        n_phys -= (n_passes - 1)*(core_end - core_start);
+    }
     const uint32_t block = hparams.attn_res_block_size;
     // a fixed loop needs at least 2 passes, a variable loop at least 1
     if (n_passes < (varying ? 1u : 2u) || !gate_rank || !core_start || core_start >= core_end || core_end > (uint32_t) n_phys ||
@@ -24,6 +33,24 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     const size_t n_slot = n_phys + (size_t) (n_passes - 1)*(core_end - core_start);
     if (n_slot > LLAMA_MAX_LAYERS) {
         throw std::runtime_error(format("inkling2_loop: %zu cache slots exceed the maximum of %d", n_slot, LLAMA_MAX_LAYERS));
+    }
+
+    // the arrays of an expanded GGUF are in execution order, the slots of a later pass follow all the physical layers
+    if (expanded) {
+        const auto n_extra = n_slot - n_phys;
+        auto reorder = [&](auto & arr) {
+            const auto src = arr;
+            for (int il = 0; il < n_phys; ++il) {
+                arr[il] = src[il < (int) core_end ? il : il + n_extra];
+            }
+        };
+        reorder(hparams.n_head_arr);
+        reorder(hparams.n_head_kv_arr);
+        reorder(hparams.n_ff_arr);
+        reorder(hparams.n_ff_exp_arr);
+        reorder(hparams.n_expert_used_arr);
+        reorder(hparams.is_swa_impl);
+        reorder(hparams.is_recr_impl);
     }
 
     // expand to the cache slots before load_tensors() allocates the layers and the memory
@@ -50,6 +77,29 @@ void llama_model_inkling2_loop::load_arch_tensors(llama_model_loader & ml) {
     const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_Q_CTRL_FORGET, LLM_TENSOR_LOOP_K_CTRL_FORGET, LLM_TENSOR_LOOP_V_CTRL_FORGET, LLM_TENSOR_LOOP_FFN_CTRL_FORGET };
 
     loop_layers.resize(core_end - core_start);
+
+    if (expanded) {
+        const llm_tensor down[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_ATTN_DOWN,   LLM_TENSOR_LOOP_K_DOWN,   LLM_TENSOR_LOOP_V_DOWN,   LLM_TENSOR_LOOP_MLP_DOWN   };
+        const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_ATTN_GAIN,   LLM_TENSOR_LOOP_K_GAIN,   LLM_TENSOR_LOOP_V_GAIN,   LLM_TENSOR_LOOP_MLP_GAIN   };
+        const llm_tensor forget[LOOP_CTRL_COUNT] = { LLM_TENSOR_LOOP_ATTN_FORGET, LLM_TENSOR_LOOP_K_FORGET, LLM_TENSOR_LOOP_V_FORGET, LLM_TENSOR_LOOP_MLP_FORGET };
+
+        for (uint32_t il = core_start; il < core_end; ++il) {
+            auto & l = loop_layers[il - core_start];
+            for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+                l.ctrl_down[c]   = create_tensor(tn(down[c],   "weight", il), {2*n_embd, rank}, 0);
+                l.ctrl_gain[c]   = create_tensor(tn(gain[c],   "weight", il), {rank, n_embd}, 0);
+                l.ctrl_forget[c] = create_tensor(tn(forget[c], "weight", il), {rank, n_embd}, 0);
+            }
+        }
+
+        const int64_t n_query = 2*(core_end - core_start);
+
+        loop_res_query    = create_tensor(tn(LLM_TENSOR_LOOP_RES_QUERY,    "weight"), {n_embd, n_query}, 0);
+        loop_kv_res_query = create_tensor(tn(LLM_TENSOR_LOOP_KV_RES_QUERY, "weight"), {n_embd, n_query}, 0);
+
+        return;
+    }
+
     for (uint32_t il = core_start; il < core_end; ++il) {
         auto & l = loop_layers[il - core_start];
         // the q, k, v and ffn message queries
@@ -97,6 +147,13 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             cur = prelude;
             blocks = prelude_blocks;
         }
+
+        // the messages of all the core layers at once, this takes more memory, so only for small batches
+        const bool hoist = pass > 0 && m.expanded && n_tokens <= 8;
+
+        ggml_tensor * msg_res = hoist ? mix(bank, bank_out, m.loop_res_query)    : nullptr;
+        ggml_tensor * msg_kv  = hoist ? mix(bank, bank_out, m.loop_kv_res_query) : nullptr;
+
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
             if (pass == 0) {
@@ -104,7 +161,36 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+
+            // the messages are [n_embd, n_tokens, n_query]
+            auto column = [&](ggml_tensor * t, int64_t c) {
+                return ggml_view_2d(ctx0, t, n_embd, n_tokens, t->nb[1], c*t->nb[2]);
+            };
+
+            ggml_tensor * messages[LOOP_CTRL_COUNT];
+            if (m.expanded) {
+                // (q, ffn) and (k, v)
+                ggml_tensor * m_res = msg_res;
+                ggml_tensor * m_kv  = msg_kv;
+
+                int64_t j = 2*(ip - start);
+                if (!hoist) {
+                    m_res = mix(bank, bank_out, ggml_view_2d(ctx0, m.loop_res_query,    n_embd, 2, m.loop_res_query->nb[1],    j*m.loop_res_query->nb[1]));
+                    m_kv  = mix(bank, bank_out, ggml_view_2d(ctx0, m.loop_kv_res_query, n_embd, 2, m.loop_kv_res_query->nb[1], j*m.loop_kv_res_query->nb[1]));
+                    j = 0;
+                }
+
+                messages[LOOP_CTRL_Q]   = column(m_res, j);
+                messages[LOOP_CTRL_K]   = column(m_kv,  j);
+                messages[LOOP_CTRL_V]   = column(m_kv,  j + 1);
+                messages[LOOP_CTRL_FFN] = column(m_res, j + 1);
+            } else {
+                ggml_tensor * msg = mix(bank, bank_out, loop.msg_query);
+                for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+                    messages[c] = column(msg, c);
+                }
+            }
+            cur = build_layer(il, ip, cur, blocks, messages, &loop);
         }
     }
 

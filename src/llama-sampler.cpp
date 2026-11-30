@@ -263,6 +263,34 @@ static void llama_log_softmax(float * array, size_t size) {
 }
 */
 
+// branchless exp for x <= 0, so that the compiler can vectorize the loops over the vocab
+// the relative error is below 2e-7 down to the smallest normal float, smaller results become 0
+static inline float llama_sampler_exp_neg(float x) {
+    const float y = x < -87.0f ? -87.0f : x;
+
+    // exp(y) = 2^n * exp(r)
+    const float t = y * 1.44269504088896341f + 12582912.0f;
+    const float n = t - 12582912.0f;
+    const float r = (y - n * 0.693359375f) + n * 2.12194440e-4f;
+
+    float e = 1.9875691500e-4f;
+    e = e * r + 1.3981999507e-3f;
+    e = e * r + 8.3334519073e-3f;
+    e = e * r + 4.1665795894e-2f;
+    e = e * r + 1.6666665459e-1f;
+    e = e * r + 5.0000001201e-1f;
+    e = e * r * r + r + 1.0f;
+
+    int32_t bits;
+    memcpy(&bits, &t, sizeof(bits));
+    bits = (bits - 0x4B400000 + 127) * (1 << 23);
+
+    float scale;
+    memcpy(&scale, &bits, sizeof(scale));
+
+    return x < -87.0f ? 0.0f : e * scale;
+}
+
 static void llama_sampler_temp_impl(llama_token_data_array * cur_p, float temp) {
     if (cur_p->size == 0) {
         return;
@@ -283,6 +311,10 @@ static void llama_sampler_temp_impl(llama_token_data_array * cur_p, float temp) 
             }
         }
 
+        return;
+    }
+
+    if (temp == 1.0f) {
         return;
     }
 
@@ -1183,11 +1215,14 @@ static void llama_sampler_dist_apply(struct llama_sampler * smpl, llama_token_da
     }
 
     // apply softmax to obtain the probabilities
+    // the sum is a separate loop, because its order must not change
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        cur_p->data[i].p = llama_sampler_exp_neg(cur_p->data[i].logit - max_l);
+    }
+
     double sum_cum = 0.0f;
     for (size_t i = 0; i < cur_p->size; ++i) {
-        float p = expf(cur_p->data[i].logit - max_l);
-        cur_p->data[i].p = p;
-        sum_cum += p;
+        sum_cum += cur_p->data[i].p;
     }
 
 #if 1
@@ -2680,7 +2715,18 @@ static const char * llama_sampler_grammar_name(const struct llama_sampler * /*sm
 static void llama_sampler_grammar_accept_impl(struct llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_grammar *) smpl->ctx;
     if (ctx->grammar) {
-        llama_grammar_accept_impl(*ctx->grammar, token);
+        try {
+            llama_grammar_accept_impl(*ctx->grammar, token);
+        } catch (const std::exception & e) {
+            // A lazy tool-call trigger can replay tokens into the grammar on
+            // certain token boundaries and underflow the stack. Rather than
+            // aborting the whole request, drop the grammar constraint for the
+            // rest of this generation; the output is still parsed downstream by
+            // the chat parser. (local patch 2026-11-25)
+            LLAMA_LOG_WARN("%s: grammar constraint disabled after accept error: %s\n", __func__, e.what());
+            llama_grammar_free_impl(ctx->grammar);
+            ctx->grammar = nullptr;
+        }
     }
 }
 

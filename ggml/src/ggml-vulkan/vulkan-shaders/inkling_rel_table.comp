@@ -1,0 +1,39 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_rel;
+    uint n_extent;
+    uint n_head;
+    uint b_offset;
+    uint r_offset;
+    uint s_offset;
+    uint d_offset;
+} p;
+
+layout(binding = 0, std430) readonly  buffer B { float data_b[]; };
+layout(binding = 1, std430) readonly  buffer R { float data_r[]; };
+layout(binding = 2, std430) readonly  buffer S { float data_s[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint id = gl_GlobalInvocationID.x;
+    const uint n_row = p.n_extent + 1;
+    if (id >= n_row) {
+        return;
+    }
+
+    const uint ih = gl_WorkGroupID.y;   // head and token
+
+    float v = -data_s[p.s_offset + ih];
+    if (id < p.n_extent) {
+        for (uint i = 0; i < p.n_rel; ++i) {
+            v += data_b[p.b_offset + id * p.n_rel + i] * data_r[p.r_offset + ih * p.n_rel + i];
+        }
+    }
+    data_d[p.d_offset + ih * n_row + id] = v;
+}

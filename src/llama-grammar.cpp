@@ -1733,11 +1733,16 @@ void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token toke
         }
     }
 
+    if (stacks_new.empty()) {
+        // A lazy tool-call trigger can replay a token the grammar cannot accept,
+        // which empties the stacks. Keep the previous valid stacks so the grammar
+        // stays active and the tool call still completes, instead of aborting the
+        // request. (local patch 2026-11-25)
+        LLAMA_LOG_WARN("%s: kept prior grammar stacks after unacceptable piece: %s (%d)\n", __func__, piece.c_str(), token);
+        return;
+    }
+
     grammar.stacks = std::move(stacks_new);
     grammar.partial_utf8 = decoded.second;
-
-    if (grammar.stacks.empty()) {
-        throw std::runtime_error("Unexpected empty grammar stack after accepting piece: " + piece + " (" + std::to_string(token) + ")");
-    }
 }
 

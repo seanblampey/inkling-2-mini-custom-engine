@@ -92,11 +92,16 @@ function syncThemeColor(progress: number) {
  * How much of the page the screen shows, in CSS px. The installed iOS app draws over the whole
  * screen even while it reports a viewport short of the status bar, which it does for a page
  * shorter than the screen (see app.css), as a locked page is: its bars are pinned against the
- * screen, not that viewport. iOS keeps screen sizes in portrait, so the shorter side is the
- * height in landscape.
+ * screen, not that viewport. That is only so while the page runs under the status bar: with no
+ * inset it starts below the bar, and the viewport is all there is. iOS keeps screen sizes in
+ * portrait, so the shorter side is the height in landscape.
  */
 function visibleHeight(): number {
 	if (!deviceStore.isIOSDevice || !deviceStore.isStandalone) return window.innerHeight;
+
+	const rootStyle = getComputedStyle(document.documentElement);
+
+	if (!parseFloat(rootStyle.getPropertyValue('--safe-area-top'))) return window.innerHeight;
 
 	const isLandscape = window.matchMedia('(orientation: landscape)').matches;
 	const screenHeight = isLandscape

@@ -1,0 +1,61 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// one row per workgroup
+
+#define WG 64
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool HAS_SCALE = false;
+
+layout(push_constant) uniform parameter
+{
+    uint ne0;
+    uint ne1;
+    uint a_offset;
+    uint s_offset;
+    uint d_offset;
+    float threshold;
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly  buffer A { float data_a[]; };
+layout(binding = 1, std430) readonly  buffer S { float data_s[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+
+shared float part[WG];
+
+float load(const uint row, const uint i) {
+    float v = data_a[p.a_offset + row * p.ne0 + i];
+    if (HAS_SCALE) {
+        v *= data_s[p.s_offset + (row % p.ne1) * p.ne0 + i];
+    }
+    return v;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.y * p.ne1 + gl_WorkGroupID.x;
+    const uint li  = gl_LocalInvocationID.x;
+
+    float sum = 0.0f;
+    for (uint i = li; i < p.ne0; i += WG) {
+        const float v = load(row, i);
+        sum += v * v;
+    }
+    part[li] = sum;
+
+    barrier();
+
+    float total = 0.0f;
+    [[unroll]] for (uint i = 0; i < WG; ++i) {
+        total += part[i];
+    }
+
+    const float factor = clamp(p.threshold / (sqrt(total) + p.eps), 0.0f, 1.0f);
+
+    for (uint i = li; i < p.ne0; i += WG) {
+        data_d[p.d_offset + row * p.ne0 + i] = load(row, i) * factor;
+    }
+}

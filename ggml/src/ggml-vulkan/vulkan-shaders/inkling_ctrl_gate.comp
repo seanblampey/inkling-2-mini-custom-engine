@@ -1,0 +1,60 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// one row of down and one token per workgroup
+
+#define WG 256
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n;
+    uint rank;
+    uint c_offset;
+    uint m_offset;
+    uint w_offset;
+    uint d_offset;
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly  buffer C { float data_c[]; };
+layout(binding = 1, std430) readonly  buffer M { float data_m[]; };
+layout(binding = 2, std430) readonly  buffer W { float data_w[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+shared vec4 part[WG];
+
+void main() {
+    const uint ir = gl_WorkGroupID.x;
+    const uint it = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationID.x;
+
+    vec4 acc = vec4(0.0f); // sum of squares of cur and message, dot products with down
+    const uint w0 = p.w_offset + ir * 2 * p.n;
+    for (uint i = li; i < p.n; i += WG) {
+        const float c = data_c[p.c_offset + it * p.n + i];
+        const float m = data_m[p.m_offset + it * p.n + i];
+        acc += vec4(c * c, m * m, c * data_w[w0 + i], m * data_w[w0 + p.n + i]);
+    }
+
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) {
+        part[gl_SubgroupID] = acc;
+    }
+
+    barrier();
+
+    if (li == 0) {
+        vec4 total = vec4(0.0f);
+        for (uint g = 0; g < gl_NumSubgroups; ++g) {
+            total += part[g];
+        }
+        const float nc = inversesqrt(total.x / float(p.n) + p.eps);
+        const float nm = inversesqrt(total.y / float(p.n) + p.eps);
+        data_d[p.d_offset + it * p.rank + ir] = total.z * nc + total.w * nm;
+    }
+}

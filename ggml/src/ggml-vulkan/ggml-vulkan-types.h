@@ -544,6 +544,12 @@ static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias{ GGML
                                                                             GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
                                                                             GGML_OP_DIV,      GGML_OP_RESHAPE };
 
+// the same with an offset instead of the clamp on the sum
+static constexpr std::initializer_list<ggml_op> topk_moe_sigmoid_norm_bias_scale{ GGML_OP_UNARY,    GGML_OP_RESHAPE,  GGML_OP_ADD,
+                                                                                  GGML_OP_ARGSORT,  GGML_OP_VIEW,     GGML_OP_GET_ROWS,
+                                                                                  GGML_OP_RESHAPE,  GGML_OP_SUM_ROWS, GGML_OP_SCALE,
+                                                                                  GGML_OP_DIV,      GGML_OP_RESHAPE };
+
 static constexpr std::initializer_list<ggml_op> topk_moe_sqrt_softplus_norm_bias{ GGML_OP_UNARY,    GGML_OP_SQRT,
                                                                                   GGML_OP_RESHAPE,  GGML_OP_ADD,
                                                                                   GGML_OP_ARGSORT,  GGML_OP_VIEW,
@@ -987,6 +993,17 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_argmax_f32;
     vk_pipeline pipeline_count_equal_i32;
+    // [1] is with the scale
+    vk_pipeline pipeline_inkling_l2_clip_f32[2];
+    // indexed by the number of states - 1
+    vk_pipeline pipeline_inkling_depth_mix_f32[8];
+    vk_pipeline pipeline_inkling_ctrl_gate_f32;
+    // indexed by rank / 4 - 1
+    vk_pipeline pipeline_inkling_ctrl_apply_f32[32];
+    // [1] is with the dynamic taps
+    vk_pipeline pipeline_inkling_short_conv_f32[2];
+    vk_pipeline pipeline_inkling_short_conv_state_f32;
+    vk_pipeline pipeline_inkling_rel_table_f32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;

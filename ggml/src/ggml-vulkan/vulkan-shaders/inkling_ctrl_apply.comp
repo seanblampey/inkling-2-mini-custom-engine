@@ -1,0 +1,56 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// rank is a multiple of 4, the gate and the rows of gain and forget are read as vec4, unrolled to keep many loads in flight
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint RANK = 64;
+
+layout(push_constant) uniform parameter
+{
+    uint n;
+    uint c_offset;
+    uint m_offset;
+    uint g_offset;
+    uint a_offset;
+    uint f_offset;
+    uint d_offset;
+} p;
+
+layout(binding = 0, std430) readonly  buffer C { float data_c[]; };
+layout(binding = 1, std430) readonly  buffer M { float data_m[]; };
+layout(binding = 2, std430) readonly  buffer G { vec4 data_g[]; };
+layout(binding = 3, std430) readonly  buffer A { vec4 data_a[]; };
+layout(binding = 4, std430) readonly  buffer F { vec4 data_f[]; };
+layout(binding = 5, std430) writeonly buffer D { float data_d[]; };
+
+float tanh_(const float x) {
+    return 1.0f - 2.0f / (exp(2.0f * x) + 1.0f);
+}
+
+void main() {
+    const uint it = gl_WorkGroupID.y;
+    const uint ic = gl_GlobalInvocationID.x;
+    if (ic >= p.n) {
+        return;
+    }
+
+    const uint n4 = RANK / 4;
+    const uint go = p.g_offset / 4 + it * n4;
+    const uint ao = p.a_offset / 4 + ic * n4;
+    const uint fo = p.f_offset / 4 + ic * n4;
+
+    float sa = 0.0f;
+    float sf = 0.0f;
+    [[unroll]] for (uint r = 0; r < n4; ++r) {
+        const vec4 g = data_g[go + r];
+        sa += dot(data_a[ao + r], g);
+        sf += dot(data_f[fo + r], g);
+    }
+
+    const float c = data_c[p.c_offset + it * p.n + ic];
+    const float m = data_m[p.m_offset + it * p.n + ic];
+    data_d[p.d_offset + it * p.n + ic] = c - tanh_(sf) * c + tanh_(sa) * m;
+}

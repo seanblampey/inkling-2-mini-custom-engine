@@ -8,8 +8,7 @@ import { APP_NAME } from './app.constants';
 export const MEDIA_QUERIES = {
 	COARSE_POINTER: '(pointer: coarse)',
 	DISPLAY_MODE_STANDALONE: '(display-mode: standalone)',
-	PREFERS_DARK: '(prefers-color-scheme: dark)',
-	PREFERS_LIGHT: '(prefers-color-scheme: light)'
+	PREFERS_DARK: '(prefers-color-scheme: dark)'
 } as const;
 
 export const THEME_COLORS = {
@@ -264,10 +263,13 @@ export const SW_CONFIG = {
 	}
 } as const;
 
+// The status bar style is 'default', not 'black-translucent': iOS 26 and later blur the top of an
+// app that draws under its status bar, and nothing on the page can stop it there. iOS reads the
+// style once, when the icon is added to the Home Screen
 export const APPLE_META_TAGS = {
 	MOBILE_WEB_APP_CAPABLE: { content: 'yes', name: 'apple-mobile-web-app-capable' },
 	MOBILE_WEB_APP_TITLE: { name: 'apple-mobile-web-app-title' },
-	STATUS_BAR_STYLE: { content: 'black-translucent', name: 'apple-mobile-web-app-status-bar-style' }
+	STATUS_BAR_STYLE: { content: 'default', name: 'apple-mobile-web-app-status-bar-style' }
 } as const;
 
 // Splash screen HTML link tag prefix used by generateSplashScreenLinks

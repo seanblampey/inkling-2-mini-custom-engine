@@ -425,6 +425,14 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
     }
 
+    // looped Inkling 2 GGUFs can use the inkling2 architecture
+    uint32_t n_loops = 0;
+    if (arch == LLM_ARCH_INKLING2 && ml.get_key(LLM_KV_NUM_LOOPS, n_loops, false) && n_loops > 1) {
+        llama_model * model = llama_model_create(LLM_ARCH_INKLING2_LOOP, params);
+        model->arch = arch;
+        return model;
+    }
+
     return llama_model_create(arch, params);
 }
 

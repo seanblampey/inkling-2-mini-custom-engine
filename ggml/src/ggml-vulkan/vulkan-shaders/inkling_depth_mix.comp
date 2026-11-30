@@ -1,0 +1,100 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// one query and one token per workgroup
+
+#define WG 256
+
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint N_STATES = 1;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+    uint q_offset;
+    uint s_offset[8];
+    uint d_offset;
+    float scale;
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly  buffer Q  { float data_q[]; };
+layout(binding = 1, std430) readonly  buffer S0 { float data_s0[]; };
+layout(binding = 2, std430) readonly  buffer S1 { float data_s1[]; };
+layout(binding = 3, std430) readonly  buffer S2 { float data_s2[]; };
+layout(binding = 4, std430) readonly  buffer S3 { float data_s3[]; };
+layout(binding = 5, std430) readonly  buffer S4 { float data_s4[]; };
+layout(binding = 6, std430) readonly  buffer S5 { float data_s5[]; };
+layout(binding = 7, std430) readonly  buffer S6 { float data_s6[]; };
+layout(binding = 8, std430) readonly  buffer S7 { float data_s7[]; };
+layout(binding = 9, std430) writeonly buffer D  { float data_d[]; };
+
+// sum of squares and dot product of each state, per subgroup
+shared vec2 part[WG][8];
+
+#define FOR_STATES(OP) OP(0) OP(1) OP(2) OP(3) OP(4) OP(5) OP(6) OP(7)
+
+void main() {
+    const uint iq = gl_WorkGroupID.x;
+    const uint it = gl_WorkGroupID.y;
+    const uint li = gl_LocalInvocationID.x;
+
+    vec2 acc[8];
+    [[unroll]] for (uint s = 0; s < 8; ++s) {
+        acc[s] = vec2(0.0f);
+    }
+
+    const uint so = it * p.n_embd;
+    const uint qo = p.q_offset + iq * p.n_embd;
+
+    for (uint i = li; i < p.n_embd; i += WG) {
+        const float q = data_q[qo + i];
+#define ACC(k) if (N_STATES > k) { const float v = data_s##k[p.s_offset[k] + so + i]; acc[k] += vec2(v * v, v * q); }
+        FOR_STATES(ACC)
+    }
+
+    [[unroll]] for (uint s = 0; s < N_STATES; ++s) {
+        const vec2 sg = subgroupAdd(acc[s]);
+        if (subgroupElect()) {
+            part[gl_SubgroupID][s] = sg;
+        }
+    }
+
+    barrier();
+
+    float coef[8];
+    float max_score = -3.402823e38f;
+    [[unroll]] for (uint s = 0; s < N_STATES; ++s) {
+        vec2 total = vec2(0.0f);
+        for (uint g = 0; g < gl_NumSubgroups; ++g) {
+            total += part[g][s];
+        }
+        const float norm = inversesqrt(total.x / float(p.n_embd) + p.eps);
+        const float score = total.y * norm * p.scale;
+        coef[s] = score;
+        max_score = max(max_score, score);
+        acc[s].x = norm;
+    }
+
+    float sum = 0.0f;
+    [[unroll]] for (uint s = 0; s < N_STATES; ++s) {
+        coef[s] = exp(coef[s] - max_score);
+        sum += coef[s];
+    }
+    [[unroll]] for (uint s = 0; s < N_STATES; ++s) {
+        coef[s] = coef[s] / sum * acc[s].x;
+    }
+
+    const uint dst = p.d_offset + (iq * p.n_tokens + it) * p.n_embd;
+    for (uint i = li; i < p.n_embd; i += WG) {
+        float v = 0.0f;
+#define OUT(k) if (N_STATES > k) { v += coef[k] * data_s##k[p.s_offset[k] + so + i]; }
+        FOR_STATES(OUT)
+        data_d[dst + i] = v;
+    }
+}

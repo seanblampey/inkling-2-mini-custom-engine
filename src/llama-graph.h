@@ -773,6 +773,13 @@ public:
     const llama_memory_hybrid_iswa_context * mctx;
 };
 
+// relative-position bias of a flash attention node
+struct llm_attn_rel {
+    ggml_tensor * table;  // F32 [extent + 1, n_head_q, n_batch]
+    ggml_tensor * pos_q;  // I32 [n_batch]
+    ggml_tensor * pos_kv; // I32 [n_kv]
+};
+
 // hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
 // the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
 // gathered by distance lines up with the mask
@@ -804,8 +811,15 @@ public:
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
     // distance from the token to the cell, extent for the empty, future and more distant cells
+    // only without rel_fa
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+
+    // flash attention adds the bias, from the positions of the tokens and the cells
+    bool rel_fa = false;
+    ggml_tensor * pos_q      = nullptr; // I32 [n_batch]
+    ggml_tensor * pos_kv     = nullptr; // I32 [n_kv]
+    ggml_tensor * pos_kv_swa = nullptr; // I32 [n_kv_swa]
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -1336,7 +1350,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+    const llm_attn_rel * rel = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1545,6 +1560,20 @@ struct llm_graph_context {
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
             ggml_tensor * sinks, // [n_head_q]
+                  float   kq_scale,
+                    int   il) const;
+
+    // same, with the bias in flash attention: rel_table is [extent + 1, n_head_q, n_tokens], see ggml_flash_attn_ext_set_rel_bias()
+    ggml_tensor * build_attn_rel(
+            llm_graph_input_mem_hybrid_iswa_rel * inp,
+            ggml_tensor * wo,
+            ggml_tensor * wo_b,
+            ggml_tensor * wo_s,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * rel_table,
+            ggml_tensor * sinks,
                   float   kq_scale,
                     int   il) const;
 

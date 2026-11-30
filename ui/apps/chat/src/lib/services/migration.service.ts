@@ -9,8 +9,12 @@
  */
 
 import {
+	ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY,
 	CONFIG_LOCALSTORAGE_KEY,
 	DB_APP_NAME_DEPRECATED,
+	DEFAULT_ALWAYS_ALLOWED_TOOL_KEYS,
+	DEFAULT_DISABLED_TOOL_KEYS,
+	DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY,
 	DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
 	IDXDB_STORES,
 	IDXDB_STORES_V1,
@@ -867,6 +871,31 @@ const searchChatsDefaultDisabledMigration: Migration = {
 		}
 	}
 };
+const TOOL_POLICY_DEFAULTS_MIGRATION_ID = 'tool-policy-defaults-v1';
+const toolPolicyDefaultsMigration: Migration = {
+	description: 'Apply the default tool policy where the user made no tool pick yet',
+	id: TOOL_POLICY_DEFAULTS_MIGRATION_ID,
+
+	async run(): Promise<void> {
+		const disabled = localStorage.getItem(DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY);
+		// the search_chats migration runs first and stores its own key, that is not a user pick
+		const hasUserPicks =
+			(disabled !== null && disabled !== JSON.stringify(withSearchChatsDisabled())) ||
+			localStorage.getItem(DISABLED_TOOL_CATEGORIES_LOCALSTORAGE_KEY) !== null ||
+			localStorage.getItem(ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY) !== null;
+
+		if (hasUserPicks) return;
+
+		localStorage.setItem(
+			DISABLED_TOOL_KEYS_LOCALSTORAGE_KEY,
+			JSON.stringify(DEFAULT_DISABLED_TOOL_KEYS)
+		);
+		localStorage.setItem(
+			ALWAYS_ALLOWED_TOOLS_LOCALSTORAGE_KEY,
+			JSON.stringify(DEFAULT_ALWAYS_ALLOWED_TOOL_KEYS)
+		);
+	}
+};
 const migrations: Migration[] = [
 	localStorageMigration,
 	idxdbMigration,
@@ -879,7 +908,8 @@ const migrations: Migration[] = [
 	renderKeysMigration,
 	modelOrgNameKeyMigration,
 	mcpServerOverridesToToolPolicyMigration,
-	searchChatsDefaultDisabledMigration
+	searchChatsDefaultDisabledMigration,
+	toolPolicyDefaultsMigration
 ];
 
 export const MigrationService = {

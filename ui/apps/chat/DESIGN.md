@@ -946,7 +946,7 @@ never a hand-written `calc()`:
 **Corners in the installed app.** The status bar and the home indicator set the screen's top
 and bottom apart on their own, so a corner control does not add its usual gap on top of their
 insets there. At the top it sits just below the status bar (`--corner-control-top`, the inset
-plus 0.25rem). At the bottom the home indicator is a short bar in the middle and the corners
+plus 0.25rem, and at least 0.5rem). At the bottom the home indicator is a short bar in the middle and the corners
 beside it are free, so a bottom corner action ignores its inset instead of stacking above the
 indicator. Its gaps from the bottom and the side are always equal, 1.75rem
 (`--corner-control-bottom` is defined from `--corner-control-side`), which keeps a 56px key
@@ -961,7 +961,10 @@ layout: solid behind the status bar and the row of corner controls under it, fad
 `--page-top`, like the fade under the desktop tab bar, so content scrolls away under them
 instead of colliding with the clock or the chat's header. A route needs no fade of its own;
 what covers the whole screen, like the expanded chat form, hides it, and it fades out as the
-page slides aside for the sidebar. Check
+page slides aside for the sidebar. The installed iOS app starts below the status bar, so its
+top inset is 0 (an icon added while the status bar style was `black-translucent` still runs under
+it), and the root layout keeps `installed-app-top-edge` over everything: an unpainted strip whose
+colour iOS 26 and later fill the status bar with, instead of blurring the top of the page. Check
 pinned content with the insets simulated (the Safe areas page in
 Storybook does this), since they are 0 in a desktop browser.
 

@@ -415,6 +415,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_INKLING,
 
         GGML_OP_UNARY,
 
@@ -463,6 +464,19 @@ extern "C" {
         GGML_UNARY_OP_COUNT,
     };
 
+    // fused operations of the Inkling 2 models, see the ggml_inkling_*() functions
+    enum ggml_inkling_op {
+        GGML_INKLING_OP_L2_CLIP,
+        GGML_INKLING_OP_DEPTH_MIX,
+        GGML_INKLING_OP_CTRL_GATE,
+        GGML_INKLING_OP_CTRL_APPLY,
+        GGML_INKLING_OP_SHORT_CONV,
+        GGML_INKLING_OP_SHORT_CONV_STATE,
+        GGML_INKLING_OP_REL_TABLE,
+
+        GGML_INKLING_OP_COUNT,
+    };
+
     enum ggml_glu_op {
         GGML_GLU_OP_REGLU,
         GGML_GLU_OP_GEGLU,
@@ -471,6 +485,7 @@ extern "C" {
         GGML_GLU_OP_GEGLU_ERF,
         GGML_GLU_OP_GEGLU_QUICK,
         GGML_GLU_OP_SWIGLU_CLAMP,
+        GGML_GLU_OP_SITU,
 
         GGML_GLU_OP_COUNT,
     };
@@ -1203,6 +1218,81 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             float                 limit);
+
+    // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
+    GGML_API struct ggml_tensor * ggml_situ_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 beta,
+            float                 lb);
+
+    // fused operations of the Inkling 2 models
+
+    // rows of a, times the optional scale [ne0, ne1], scaled down to an L2 norm of at most threshold
+    GGML_API struct ggml_tensor * ggml_inkling_l2_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * scale,
+            float                 threshold,
+            float                 eps);
+
+    // mix of the RMS normalized states [n_embd, n_tokens] with softmax weights from the dot products with the
+    // queries [n_embd, n_query], the result is [n_embd, n_tokens, n_query]
+    GGML_API struct ggml_tensor * ggml_inkling_depth_mix(
+            struct ggml_context *  ctx,
+            struct ggml_tensor  *  query,
+            struct ggml_tensor  ** states,
+            int                    n_states,
+            float                  scale,
+            float                  eps);
+
+    // down [2*n, rank] times the concatenation of the RMS normalized cur and message [n, n_tokens], the result is [rank, n_tokens]
+    GGML_API struct ggml_tensor * ggml_inkling_ctrl_gate(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * message,
+            struct ggml_tensor  * down,
+            float                 eps);
+
+    // cur - tanh(forget*gate)*cur + tanh(gain*gate)*message, with gate [rank, n_tokens], gain and forget [rank, n]
+    GGML_API struct ggml_tensor * ggml_inkling_ctrl_apply(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * message,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * gain,
+            struct ggml_tensor  * forget);
+
+    // causal short convolution with a residual: factor*(cur + conv(past, cur)), dynamic adds input-dependent taps per head
+    //   cur     [n_ch, n_tokens]
+    //   past    [n_conv - 1, n_ch, n_seqs]   the last inputs before cur
+    //   weight  [n_conv, n_ch]
+    //   dynamic [n_conv*n_head, n_tokens]     may be NULL, n_head divides n_ch
+    GGML_API struct ggml_tensor * ggml_inkling_short_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * dynamic,
+            float                 factor);
+
+    // the last n_conv - 1 inputs of the sequences in the state, as [n_conv - 1, n_ch] rows, dst is a view of the state
+    GGML_API struct ggml_tensor * ggml_inkling_short_conv_state(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * dst,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur);
+
+    // table of the relative-position bias: bias [n_rel, n_extent], r [n_rel, n_head, n_tokens], sinks [n_head, n_tokens]
+    //   result[d, h, t] = (d < n_extent ? dot(bias[d], r[h, t]) : 0) - sinks[h, t], with n_extent + 1 rows
+    GGML_API struct ggml_tensor * ggml_inkling_rel_table(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * sinks);
+
+    GGML_API enum ggml_inkling_op ggml_get_inkling_op(const struct ggml_tensor * tensor);
 
     // normalize along rows
     GGML_API struct ggml_tensor * ggml_norm(
@@ -2282,6 +2372,17 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    // relative-position bias, added to the KQ values before the softmax
+    // table:  [n_extent + 1, n_head, n_batch] F32, the bias of a distance, the last row applies to distances outside [0, n_extent)
+    // pos_q:  [n_batch] I32, the positions of the queries
+    // pos_kv: [n_kv]    I32, the positions of the cells, INT32_MIN/2 for empty cells
+    // the query and cell distance is pos_q - pos_kv, only one stream is supported
+    GGML_API void ggml_flash_attn_ext_set_rel_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * pos_q,
+            struct ggml_tensor * pos_kv);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
